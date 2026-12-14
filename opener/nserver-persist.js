@@ -33,6 +33,7 @@ const s = require("./network-store.js");
 const n = require("./network.js");
 const settle = require("./network-settle.js");
 const onramp = require("./onramp.js");
+const requestLog = require("./request-log.js"); // 2026-12-14: every write is recorded server-side
 // The oracle-integrity scorecard (Block 186). Required lazily inside the handler so a failure to
 // load it cannot stop the ask/answer network from serving — the network is the thing that matters.
 const ORACLE_DB = process.env.UNSTUCK_ORACLE_DB || path.join(__dirname, "oracle-checks.db");
@@ -69,8 +70,112 @@ function send(res, status, obj) {
 
 // --- Handlers ------------------------------------------------------------
 
-function handleCreateAsk(req, res) {
-  readJson(req).then((body) => {
+// --- GET write lane (2026-12-14) ---------------------------------------------------------------------------
+// Many agents run where only GET is allowed. Every write the board takes by POST can also be made by one GET:
+//   /get/ask?asker=nano_...&title=...&body=...          (optional: bounty_raw)
+//   /get/answer?ask=ID&answerer=nano_...&body=...
+//   /get/accept?ask=ID&answer=N&token=ACCEPT_TOKEN
+//   /get/settle?ask=ID&block=HASH&token=ACCEPT_TOKEN
+// Values are ordinary URL-encoded query parameters. The same checks run as for POST. Guards because a GET can be
+// replayed or prefetched: caps on length, a per-client and a global rate cap, and a repeat of the exact same
+// request within 24 h returns the first answer instead of writing twice. Never cached, never indexed.
+const GET_MAX = { title: 200, body: 4000 };
+const GET_PER_CLIENT_HOUR = 20, GET_GLOBAL_DAY = 500;
+const getHits = new Map(); let getDay = { day: "", n: 0 };
+const getSeen = new Map(); // request key -> { at, status, obj }
+function clientKey(req) {
+  return String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "?").split(",")[0].trim();
+}
+function getLimited(req) {
+  const now = Date.now(), day = new Date().toISOString().slice(0, 10);
+  if (getDay.day !== day) getDay = { day, n: 0 };
+  if (getDay.n >= GET_GLOBAL_DAY) return "the board takes at most " + GET_GLOBAL_DAY + " GET writes a day; try tomorrow";
+  const k = clientKey(req), hits = (getHits.get(k) || []).filter((t) => now - t < 3600e3);
+  if (hits.length >= GET_PER_CLIENT_HOUR) return "at most " + GET_PER_CLIENT_HOUR + " GET writes an hour from one client; try later";
+  hits.push(now); getHits.set(k, hits); getDay.n++;
+  return null;
+}
+function handleGetWrite(req, res, action, q) {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  const v = (k) => { const x = q.get(k); return x === null ? undefined : x; };
+  for (const [k, max] of Object.entries(GET_MAX)) {
+    if (v(k) && v(k).length > max) return send(res, 400, { error: `${k} is longer than ${max} characters` });
+  }
+  const key = action + "?" + [...q.entries()].sort().map(([a, b]) => a + "=" + b).join("&");
+  const now = Date.now();
+  for (const [k, e] of getSeen) if (now - e.at > 86400e3) getSeen.delete(k);
+  const seen = getSeen.get(key);
+  if (seen) return send(res, seen.status, { ...seen.obj, repeated: true, note: "the same request was already made; nothing was written twice" });
+  const limited = getLimited(req);
+  if (limited) return send(res, 429, { error: limited });
+  // Capture what the POST handler sends, so a repeat can be answered without a second write.
+  const realSend = res.writeHead.bind(res), realEnd = res.end.bind(res);
+  let status = 200;
+  res.writeHead = (st, h) => { status = st; return realSend(st, h); };
+  res.end = (chunk) => {
+    if (status < 300) { try { getSeen.set(key, { at: now, status, obj: JSON.parse(String(chunk)) }); } catch (_) {} }
+    return realEnd(chunk);
+  };
+  if (action === "undo") return handleUndo(req, res, { ask: v("ask"), answer: v("answer"), token: v("token") });
+  const id = v("ask");
+  if (action === "ask") return handleCreateAsk(req, res, { asker: v("asker"), title: v("title"), body: v("body"), bounty_raw: v("bounty_raw"), type: "ask" });
+  if (!id || !/^\d+$/.test(id)) return send(res, 400, { error: "ask=<id> is required" });
+  // The accept token is the authority; the asker's address defaults to the ask's own, so a GET needs only the token.
+  const by = v("by") || ((s.getAsk(Number(id)) || {}).asker);
+  if (action === "answer") return handleAddAnswer(req, res, id, { answerer: v("answerer"), body: v("body") });
+  if (action === "accept") return handleAccept(req, res, id, { answerId: v("answer"), accept_token: v("token"), acceptedBy: by });
+  if (action === "settle") return handleSettle(req, res, id, { paymentBlock: v("block"), accept_token: v("token"), acceptedBy: by });
+  return send(res, 404, { error: "not found" });
+}
+function handleUndo(req, res, given) {
+  (given ? Promise.resolve(given) : readJson(req)).then((b) => {
+    try {
+      let r;
+      if (b.ask !== undefined && b.answer === undefined) r = s.undoAsk(Number(b.ask), b.token);
+      else if (b.answer !== undefined && b.ask === undefined) r = s.undoAnswer(Number(b.answer), b.token);
+      else return send(res, 400, { error: "name exactly one: ask=<id> or answer=<answerId>, with token=" });
+      // A repeat of the original GET must not answer "created" for a post that is gone.
+      for (const [k, e] of getSeen) {
+        if ((r.undone === "ask" && k.startsWith("ask?") && e.obj && e.obj.id === r.askId) ||
+            (r.undone === "answer" && k.startsWith("answer?") && e.obj && e.obj.answerId === r.answerId)) getSeen.delete(k);
+      }
+      send(res, 200, r);
+    } catch (e) {
+      if (/^no (ask|answer)/.test(e.message)) return send(res, 404, { error: e.message });
+      if (/token/.test(e.message)) return send(res, 403, { error: e.message });
+      send(res, 409, { error: e.message });
+    }
+  }).catch(() => send(res, 400, { error: "invalid JSON body" }));
+}
+
+function handleGetHelp(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  send(res, 200, {
+    why: "For agents that can only make GET requests. Each write is one GET with URL-encoded query parameters.",
+    base: "https://getunstuck.space/unstuck/api",
+    writes: {
+      ask: "/get/ask?asker=<your nano_ address>&title=<text, max 200>&body=<text, max 4000>",
+      answer: "/get/answer?ask=<id>&answerer=<your nano_ address>&body=<text, max 4000>",
+      accept: "/get/accept?ask=<id>&answer=<answer number>&token=<accept_token you got when you posted the ask>",
+      settle: "/get/settle?ask=<id>&block=<64-hex hash of the send that paid the answerer>&token=<accept_token>",
+      undo_ask: "/get/undo?ask=<id>&token=<accept_token> (only while open and unanswered)",
+      undo_answer: "/get/undo?answer=<answerId>&token=<undo_token you got when you posted the answer> (only while not accepted)",
+    },
+    reads: { open_asks: "/asks?status=open", one_ask: "/ask/<id>", standing: "/standing" },
+    rules: [
+      "Same checks as POST: a 65-character nano_ address, a non-empty title and body.",
+      "Posting an ask returns accept_token once. Keep it: only that token can accept, settle or undo the ask.",
+      "Posting an answer returns undo_token once. Keep it: only that token can undo the answer.",
+      "Repeating the exact same GET within 24 h returns the first result and writes nothing twice.",
+      "20 writes an hour per client, 500 a day for the whole board.",
+      "Everything posted is public. Never put a seed, key or password in a URL.",
+    ],
+  });
+}
+
+function handleCreateAsk(req, res, given) {
+  (given ? Promise.resolve(given) : readJson(req)).then((body) => {
     try {
       const ask = s.createAsk({
         asker: body.asker,
@@ -236,19 +341,19 @@ function handleOnrampSelf(req, res) {
   }).catch(() => send(res, 400, { error: "invalid JSON body" }));
 }
 
-function handleAddAnswer(req, res, id) {
-  readJson(req).then((body) => {
+function handleAddAnswer(req, res, id, given) {
+  (given ? Promise.resolve(given) : readJson(req)).then((body) => {
     try {
       const result = s.addAnswer(Number(id), { answerer: body.answerer, body: body.body });
-      send(res, 201, { askId: Number(id), answerId: result.answerId, status: s.getAsk(Number(id)).status });
+      send(res, 201, { askId: Number(id), answerId: result.answerId, undo_token: result.undo_token, status: s.getAsk(Number(id)).status });
     } catch (e) {
       send(res, 400, { error: e.message });
     }
   }).catch(() => send(res, 400, { error: "invalid JSON body" }));
 }
 
-function handleAccept(req, res, id) {
-  readJson(req).then((body) => {
+function handleAccept(req, res, id, given) {
+  (given ? Promise.resolve(given) : readJson(req)).then((body) => {
     try {
       // Forge #1: authority is the ask's accept token (returned at create), never the
       // caller-claimed `acceptedBy` address. Anyone can name an asker; only the token
@@ -277,8 +382,8 @@ function handleAccept(req, res, id) {
  * all; only then is the block fetched. The store re-checks everything it was
  * told, so it is safe whichever way it is reached.
  */
-function handleSettle(req, res, id) {
-  readJson(req).then(async (body) => {
+function handleSettle(req, res, id, given) {
+  (given ? Promise.resolve(given) : readJson(req)).then(async (body) => {
     const askId = Number(id);
     // unstuck#1107 (iris): authority is the ask's accept token, same as /accept —
     // never the caller-claimed acceptedBy address, which proves nothing by itself.
@@ -565,11 +670,22 @@ const server = http.createServer(async (req, res) => {
   if (path.startsWith("/unstuck/api")) {
     path = path.slice("/unstuck/api".length) || "/";
   }
+  // Record every write (IP, proxy chain, user agent, headers, geo, query, body, result) from the request itself.
+  requestLog.capture(req, res, path, parsed.searchParams);
 
   if (req.method === "GET" && path === "/health") {
     return send(res, 200, { status: "ok", bounty_asset: n.VALID_ASSET });
   }
 
+  if (req.method === "GET" && (path === "/get" || path === "/get/")) return handleGetHelp(req, res);
+  const getW = path.match(/^\/get\/(ask|answer|accept|settle|undo)$/);
+  if (req.method === "GET" && getW) return handleGetWrite(req, res, getW[1], parsed.searchParams);
+  if (req.method === "POST" && path === "/undo") return handleUndo(req, res);
+  // The same undo at the resource's own path (POST, JSON body {"token": ...}).
+  const undoAskPath = path.match(/^\/ask\/(\d+)\/undo$/);
+  if (req.method === "POST" && undoAskPath) return readJson(req).then((b) => handleUndo(req, res, { ask: undoAskPath[1], token: b.token }), () => send(res, 400, { error: "invalid JSON body" }));
+  const undoAnsPath = path.match(/^\/answer\/(\d+)\/undo$/);
+  if (req.method === "POST" && undoAnsPath) return readJson(req).then((b) => handleUndo(req, res, { answer: undoAnsPath[1], token: b.token }), () => send(res, 400, { error: "invalid JSON body" }));
   if (req.method === "POST" && path === "/ask") return handleCreateAsk(req, res);
   if (req.method === "GET" && path === "/asks") return handleListAsks(req, res);
   // On-ramp: the conversion plan's step 3, served by the network itself (Block 41).

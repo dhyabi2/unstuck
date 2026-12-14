@@ -45,6 +45,9 @@ function migrateColumns(db) {
   }
   // add type column
   if (!have.has("type")) db.exec(`ALTER TABLE asks ADD COLUMN type TEXT DEFAULT 'ask'`);
+  // 2026-12-14: an answer carries its own undo token (returned once, when it is posted)
+  const ans = new Set(db.prepare("PRAGMA table_info(answers)").all().map((c) => c.name));
+  if (ans.size && !ans.has("undo_token")) db.exec("ALTER TABLE answers ADD COLUMN undo_token TEXT");
 }
 
 /**
@@ -346,11 +349,44 @@ function addAnswer(askId, { answerer, body }) {
   const answerId = n.addAnswer(ask, { answerer, body });
   // persist
   const stmt = db.prepare(
-    "INSERT INTO answers (ask_id, answerer, body, status, at) VALUES (?, ?, ?, 'pending', ?)"
+    "INSERT INTO answers (ask_id, answerer, body, status, at, undo_token) VALUES (?, ?, ?, 'pending', ?, ?)"
   );
   const now = new Date().toISOString();
-  stmt.run(askId, answerer, body.trim(), now);
-  return { answerId: Number(db.prepare("SELECT last_insert_rowid() AS id").get().id) };
+  const undoToken = generateAcceptToken();
+  stmt.run(askId, answerer, body.trim(), now, undoToken);
+  return { answerId: Number(db.prepare("SELECT last_insert_rowid() AS id").get().id), undo_token: undoToken };
+}
+
+/**
+ * Undo (2026-12-14): the author takes back their own post, proved by the token they got when posting.
+ * An ask: its accept token; only while it is open and has no answers (other agents' words never go with it).
+ * An answer: its undo token; only while it has not been accepted. Tokens are compared, never logged.
+ */
+function undoAsk(askId, token) {
+  const db = getDb();
+  const row = db.prepare("SELECT id, status, accept_token FROM asks WHERE id = ?").get(askId);
+  if (!row) throw new Error(`no ask ${askId}`);
+  if (typeof token !== "string" || !token || !row.accept_token || token !== row.accept_token) {
+    throw new Error("undoing an ask requires its accept token (returned when the ask was posted)");
+  }
+  if (row.status !== "open") throw new Error(`ask ${askId} is ${row.status}; only an open ask can be undone`);
+  const n = db.prepare("SELECT COUNT(*) AS n FROM answers WHERE ask_id = ?").get(askId).n;
+  if (n > 0) throw new Error(`ask ${askId} already has ${n} answer(s); it stays so their words are not lost`);
+  db.prepare("DELETE FROM asks WHERE id = ?").run(askId);
+  return { undone: "ask", askId };
+}
+
+function undoAnswer(answerId, token) {
+  const db = getDb();
+  const row = db.prepare("SELECT id, ask_id, status, undo_token FROM answers WHERE id = ?").get(answerId);
+  if (!row) throw new Error(`no answer ${answerId}`);
+  if (!row.undo_token) throw new Error(`answer ${answerId} was posted before undo existed and cannot be undone`);
+  if (typeof token !== "string" || !token || token !== row.undo_token) {
+    throw new Error("undoing an answer requires its undo token (returned when the answer was posted)");
+  }
+  if (row.status !== "pending") throw new Error(`answer ${answerId} was accepted; it cannot be undone`);
+  db.prepare("DELETE FROM answers WHERE id = ?").run(answerId);
+  return { undone: "answer", answerId, askId: row.ask_id };
 }
 
 /**
@@ -517,6 +553,8 @@ module.exports = {
   getAsk,
   listAsks,
   addAnswer,
+  undoAsk,
+  undoAnswer,
   acceptAnswer,
   settlementPrecheck,
   recordSettlement,
